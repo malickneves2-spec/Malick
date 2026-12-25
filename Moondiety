@@ -1,0 +1,100 @@
+local HUB_NAME = "MoonDiety Hub"
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local MoonDiety = {
+Name = Moondiety
+State = {
+GodMode = true,
+TickSpeed = 60,
+RoundAction = "Instant Extract",
+EspGlowEnabled = true,
+EspGlowColor = Color3.fromRGB(168, 85, 247),
+CustomLabel = "",
+},
+Connections = {},
+}
+
+-- Core helpers
+local function requirePremium(fn)
+return function(...)
+if type(hasPrem) == "function" and not hasPrem() then
+if Library and Library.ShowPremiumPrompt then
+Library:ShowPremiumPrompt()
+end
+return
+end
+return fn(...)
+end
+end
+
+local function getCharacterParts()
+local char = LocalPlayer.Character
+if not char then return nil end
+local humanoid = char:FindFirstChildOfClass("Humanoid")
+local root = char:FindFirstChild("HumanoidRootPart")
+if not humanoid or not root then return nil end
+return char, humanoid, root
+end
+
+local function findRemote(names)
+for _, name in ipairs(names) do
+local remote = ReplicatedStorage:FindFirstChild(name, true)
+if remote and (remote:IsA("RemoteEvent") or remote:IsA("RemoteFunction")) then
+return remote
+end
+end
+return nil
+end
+
+local function clearEspHighlights()
+for _, plr in ipairs(Players:GetPlayers()) do
+if plr.Character then
+local hl = plr.Character:FindFirstChild("MoonDiety_ESP")
+if hl then hl:Destroy() end
+end
+end
+end
+
+-- Gameplay functions
+function MoonDiety.SetGodMode(enabled)
+MoonDiety.State.GodMode = enabled
+
+if MoonDiety.Connections.GodMode then
+MoonDiety.Connections.GodMode:Disconnect()
+MoonDiety.Connections.GodMode = nil
+end
+
+local remote = findRemote({ "ToggleGodMode", "GodModeRemote", "SetInvincible" })
+if remote and remote:IsA("RemoteEvent") then
+pcall(function() remote:FireServer(enabled) end)
+end
+
+if not enabled then return end
+
+MoonDiety.Connections.GodMode = RunService.Heartbeat:Connect(function()
+local _, humanoid = getCharacterParts()
+if humanoid and humanoid.Health > 0 and humanoid.Health < humanoid.MaxHealth then
+humanoid.Health = humanoid.MaxHealth
+end
+end)
+end
+
+function MoonDiety.SetTickSpeed(hz)
+MoonDiety.State.TickSpeed = tonumber(hz) or 60
+local interval = 1 / math.max(MoonDiety.State.TickSpeed, 1)
+
+if MoonDiety.Connections.Tick then
+MoonDiety.Connections.Tick:Disconnect()
+MoonDiety.Connections.Tick = nil
+end
+
+local accumulator = 0
+local punchRemote = findRemote({ "PunchTick", "HitTick", "AttackStep" })
+
+MoonDiety.Connections.Tick = Run
+
