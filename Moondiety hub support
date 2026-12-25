@@ -1,0 +1,591 @@
+local hub_name = "MoonDiety Hub"
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Library = rawget(_G, "MoonDietyLibrary") or {
+ShowPremiumPrompt = function()
+warn("[MoonDiety] Premium feature locked.")
+end,
+}
+
+local function hasPrem()
+return true
+end
+
+local MoonDiety = {
+Name = Moondiety hub,
+State = {
+GodMode = true,
+TickSpeed = 60,
+RoundAction = "Instant Extract",
+EspGlowEnabled = true,
+EspGlowColor = Color3.fromRGB(168, 85, 247),
+CustomLabel = "",
+ColorIndex = 1,
+},
+Connections = {
+GodMode = nil,
+Tick = nil,
+EspPlayers = nil,
+DragUi = nil,
+},
+Gui = nil,
+UiRefs = {
+GodButton = nil,
+EspButton = nil,
+TickBox = nil,
+},
+EspGeneration = 0,
+}
+
+local ESP_PALETTE = {
+Color3.fromRGB(168, 85, 247),
+Color3.fromRGB(59, 130, 246),
+Color3.fromRGB(34, 197, 94),
+Color3.fromRGB(239, 68, 68),
+}
+
+local function disconnectKey(key)
+local conn = MoonDiety.Connections[key]
+if not conn then
+return
+end
+if type(conn) == "table" and conn.Disconnect then
+pcall(function()
+conn:Disconnect()
+end)
+elseif typeof(conn) == "RBXScriptConnection" then
+conn:Disconnect()
+end
+MoonDiety.Connections[key] = nil
+end
+
+local function setConnection(key, conn)
+disconnectKey(key)
+MoonDiety.Connections[key] = conn
+return conn
+end
+
+local function requirePremium(fn)
+return function(...)
+if type(hasPrem) == "function" and not hasPrem() then
+if Library and Library.ShowPremiumPrompt then
+Library:ShowPremiumPrompt()
+end
+return
+end
+return fn(...)
+end
+end
+
+local function syncUiState()
+local refs = MoonDiety.UiRefs
+if refs.GodButton and refs.GodButton.Parent then
+refs.GodButton.Text = "GodMode: " .. (MoonDiety.State.GodMode and "ON" or "OFF")
+end
+if refs.EspButton and refs.EspButton.Parent then
+refs.EspButton.Text = "ESP Glow: " .. (MoonDiety.State.EspGlowEnabled and "ON" or "OFF")
+end
+if refs.TickBox and refs.TickBox.Parent then
+refs.TickBox.Text = "Tick Hz: " .. tostring(MoonDiety.State.TickSpeed)
+end
+end
+
+local function getCharacterParts()
+local char = LocalPlayer.Character
+if not char then
+return nil
+end
+local humanoid = char:FindFirstChildOfClass("Humanoid")
+local root = char:FindFirstChild("HumanoidRootPart")
+if not humanoid or not root then
+return nil
+end
+return char, humanoid, root
+end
+
+local function findRemote(names, className)
+local expectedClass = className or "RemoteEvent"
+for _, name in ipairs(names) do
+local ok, remote = pcall(function()
+return ReplicatedStorage:FindFirstChild(name, true)
+end)
+if ok and remote and remote:IsA(expectedClass) and remote.Parent then
+return remote
+end
+end
+return nil
+end
+
+local function removePlayerHighlight(plr)
+local char = plr and plr.Character
+if char then
+local hl = char:FindFirstChild("MoonDiety_ESP")
+if hl then
+hl:Destroy()
+end
+end
+end
+
+local function clearEspHighlights()
+for _, plr in ipairs(Players:GetPlayers()) do
+removePlayerHighlight(plr)
+end
+end
+
+local function syncPlayerHighlight(plr)
+if not plr or plr == LocalPlayer then
+removePlayerHighlight(plr)
+return
+end
+
+local char = plr.Character
+local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+local valid = MoonDiety.State.EspGlowEnabled
+and char
+and char.Parent
+and humanoid
+and humanoid.Health > 0
+
+if not valid then
+removePlayerHighlight(plr)
+return
+end
+
+local hl = char:FindFirstChild("MoonDiety_ESP")
+if not hl then
+hl = Instance.new("Highlight")
+hl.Name = "MoonDiety_ESP"
+hl.OutlineColor = Color3.new(1, 1, 1)
+hl.Parent = char
+end
+hl.FillColor = MoonDiety.State.EspGlowColor
+end
+
+local function applyEspHighlights()
+if not MoonDiety.State.EspGlowEnabled then
+clearEspHighlights()
+return
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+syncPlayerHighlight(plr)
+end
+end
+
+local function hookEspLifecycle()
+disconnectKey("EspPlayers")
+
+MoonDiety.EspGeneration += 1
+local gen = MoonDiety.EspGeneration
+local tracked = {}
+local pendingSync = {}
+
+local function isCurrent()
+return MoonDiety.State.EspGlowEnabled and MoonDiety.EspGeneration == gen
+end
+
+local function scheduleSync(plr)
+if pendingSync[plr] then
+return
+end
+pendingSync[plr] = true
+task.defer(function()
+pendingSync[plr] = nil
+if isCurrent() then
+syncPlayerHighlight(plr)
+end
+end)
+end
+
+local function clearPlayerWatch(plr)
+local entry = tracked[plr]
+if not entry then
+return
+end
+if entry.charConn then
+entry.charConn:Disconnect()
+end
+if entry.diedConn then
+entry.diedConn:Disconnect()
+end
+tracked[plr] = nil
+pendingSync[plr] = nil
+end
+
+local function bindHumanoidDied(plr, char)
+if not isCurrent() then
+return
+end
+
+local entry = tracked[plr]
+if not entry then
+return
+end
+if entry.diedConn then
+entry.diedConn:Disconnect()
+entry.diedConn = nil
+end
+
+local humanoid = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+if not humanoid or not isCurrent() or tracked[plr] ~= entry then
+return
+end
+
+entry.diedConn = humanoid.Died:Connect(function()
+scheduleSync(plr)
+end)
+end
+
+local function watchPlayer(plr)
+if plr == LocalPlayer or tracked[plr] then
+return
+end
+
+local entry = { charConn = nil, diedConn = nil }
+tracked[plr] = entry
+
+entry.charConn = plr.CharacterAdded:Connect(function(char)
+if not isCurrent() then
+return
+end
+task.spawn(bindHumanoidDied, plr, char)
+scheduleSync(plr)
+end)
+
+if plr.Character then
+task.spawn(bindHumanoidDied, plr, plr.Character)
+end
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+watchPlayer(plr)
+end
+
+local addedConn = Players.PlayerAdded:Connect(function(plr)
+if not isCurrent() then
+return
+end
+watchPlayer(plr)
+scheduleSync(plr)
+end)
+
+local removedConn = Players.PlayerRemoving:Connect(function(plr)
+clearPlayerWatch(plr)
+removePlayerHighlight(plr)
+end)
+
+setConnection("EspPlayers", {
+Disconnect = function()
+addedConn:Disconnect()
+removedConn:Disconnect()
+for plr in pairs(tracked) do
+clearPlayerWatch(plr)
+end
+table.clear(pendingSync)
+end,
+})
+end
+
+local function isPointerMove(input)
+return input.UserInputType == Enum.UserInputType.MouseMovement
+or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function enableDrag(frame, handle)
+local dragging = false
+local activeInput = nil
+local dragStart = nil
+local startPos = nil
+local inputEndedConn = nil
+
+local function clearActiveInput()
+if inputEndedConn then
+inputEndedConn:Disconnect()
+inputEndedConn = nil
+end
+dragging = false
+activeInput = nil
+end
+
+local beganConn = handle.InputBegan:Connect(function(input)
+if dragging then
+return
+end
+if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+clearActiveInput()
+dragging = true
+activeInput = input
+dragStart = input.Position
+startPos = frame.Position
+inputEndedConn = input.Changed:Connect(function()
+if input.UserInputState == Enum.UserInputState.End
+or input.UserInputState == Enum.UserInputState.Cancel then
+clearActiveInput()
+end
+end)
+end
+end)
+
+local globalChangedConn = UserInputService.InputChanged:Connect(function(input)
+if not dragging or not activeInput then
+return
+end
+if input.UserInputType ~= activeInput.UserInputType or not isPointerMove(input) then
+return
+end
+local delta = input.Position - dragStart
+frame.Position = UDim2.new(
+startPos.X.Scale,
+startPos.X.Offset + delta.X,
+startPos.Y.Scale,
+startPos.Y.Offset + delta.Y
+)
+end)
+
+local globalEndedConn = UserInputService.InputEnded:Connect(function(input)
+if input == activeInput then
+clearActiveInput()
+end
+end)
+
+setConnection("DragUi", {
+Disconnect = function()
+clearActiveInput()
+beganConn:Disconnect()
+globalChangedConn:Disconnect()
+globalEndedConn:Disconnect()
+end,
+})
+end
+
+function MoonDiety.SetGodMode(enabled)
+enabled = not not enabled
+MoonDiety.State.GodMode = enabled
+disconnectKey("GodMode")
+syncUiState()
+
+local remote = findRemote({ "ToggleGodMode", "GodModeRemote", "SetInvincible" }, "RemoteEvent")
+if remote then
+pcall(function()
+remote:FireServer(enabled)
+end)
+end
+
+if not enabled then
+return
+end
+
+setConnection("GodMode", RunService.Heartbeat:Connect(function()
+local _, humanoid = getCharacterParts()
+if humanoid and humanoid.Health > 0 and humanoid.Health < humanoid.MaxHealth then
+humanoid.Health = humanoid.MaxHealth
+end
+end))
+end
+
+function MoonDiety.SetTickSpeed(hz)
+local parsed = tonumber(hz)
+if not parsed or parsed ~= parsed or parsed == math.huge or parsed == -math.huge then
+parsed = MoonDiety.State.TickSpeed
+end
+MoonDiety.State.TickSpeed = math.clamp(parsed, 1, 240)
+local interval = 1 / MoonDiety.State.TickSpeed
+disconnectKey("Tick")
+syncUiState()
+
+local accumulator = 0
+local remoteNames = { "PunchTick", "HitTick", "AttackStep" }
+local cachedRemote = findRemote(remoteNames, "RemoteEvent")
+local lookupAttempts = 0
+local lastLookup = os.clock()
+
+setConnection("Tick", RunService.Heartbeat:Connect(function(dt)
+accumulator += dt
+if accumulator < interval then
+return
+end
+accumulator %= interval
+
+if (not cachedRemote or not cachedRemote.Parent) and lookupAttempts < 5 and (os.clock() - lastLookup) >= 3 then
+lastLookup = os.clock()
+lookupAttempts += 1
+cachedRemote = findRemote(remoteNames, "RemoteEvent")
+end
+
+if cachedRemote and cachedRemote.Parent then
+pcall(function()
+cachedRemote:FireServer()
+end)
+end
+end))
+end
+
+MoonDiety.ToggleEsp = requirePremium(function(enabled)
+enabled = not not enabled
+MoonDiety.State.EspGlowEnabled = enabled
+syncUiState()
+if enabled then
+hookEspLifecycle()
+applyEspHighlights()
+else
+MoonDiety.EspGeneration += 1
+disconnectKey("EspPlayers")
+clearEspHighlights()
+end
+end)
+
+function MoonDiety.SetEspColor(color3)
+if typeof(color3) ~= "Color3" then
+return
+end
+MoonDiety.State.EspGlowColor = color3
+for i, paletteColor in ipairs(ESP_PALETTE) do
+if paletteColor == color3 then
+MoonDiety.State.ColorIndex = i
+break
+end
+end
+if MoonDiety.State.EspGlowEnabled then
+applyEspHighlights()
+end
+end
+
+function MoonDiety.Destroy()
+MoonDiety.EspGeneration += 1
+MoonDiety.State.EspGlowEnabled = false
+for key in pairs(MoonDiety.Connections) do
+disconnectKey(key)
+end
+clearEspHighlights()
+MoonDiety.UiRefs.GodButton = nil
+MoonDiety.UiRefs.EspButton = nil
+MoonDiety.UiRefs.TickBox = nil
+if MoonDiety.Gui then
+MoonDiety.Gui:Destroy()
+MoonDiety.Gui = nil
+end
+syncUiState()
+end
+
+function MoonDiety.MountExampleUI()
+disconnectKey("DragUi")
+
+local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+local existing = playerGui:FindFirstChild("MoonDietyHubGui")
+if existing then
+existing:Destroy()
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "MoonDietyHubGui"
+gui.ResetOnSpawn = false
+gui.Parent = playerGui
+MoonDiety.Gui = gui
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(290, 248)
+panel.Position = UDim2.fromScale(0.5, 0.5)
+panel.AnchorPoint = Vector2.new(0.5, 0.5)
+panel.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+panel.BorderSizePixel = 0
+panel.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = panel
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 0, 34)
+title.Position = UDim2.fromOffset(8, 6)
+title.BackgroundTransparency = 1
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = hub_name
+title.Parent = panel
+
+enableDrag(panel, title)
+
+local function makeButton(text, yPos, color, onClick)
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(1, -16, 0, 34)
+btn.Position = UDim2.fromOffset(8, yPos)
+btn.BackgroundColor3 = color
+btn.BorderSizePixel = 0
+btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+btn.Font = Enum.Font.GothamSemibold
+btn.TextSize = 13
+btn.Text = text
+btn.Parent = panel
+
+local c = Instance.new("UICorner")
+c.CornerRadius = UDim.new(0, 6)
+c.Parent = btn
+
+btn.MouseButton1Click:Connect(onClick)
+return btn
+end
+
+local godBtn = makeButton("GodMode: " .. (MoonDiety.State.GodMode and "ON" or "OFF"), 46, Color3.fromRGB(48, 48, 64), function()
+MoonDiety.SetGodMode(not MoonDiety.State.GodMode)
+end)
+
+local espBtn = makeButton("ESP Glow: " .. (MoonDiety.State.EspGlowEnabled and "ON" or "OFF"), 86, Color3.fromRGB(48, 48, 64), function()
+MoonDiety.ToggleEsp(not MoonDiety.State.EspGlowEnabled)
+end)
+
+local tickBox = Instance.new("TextBox")
+tickBox.Size = UDim2.new(1, -16, 0, 34)
+tickBox.Position = UDim2.fromOffset(8, 126)
+tickBox.BackgroundColor3 = Color3.fromRGB(34, 34, 46)
+tickBox.BorderSizePixel = 0
+tickBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+tickBox.Font = Enum.Font.Gotham
+tickBox.TextSize = 13
+tickBox.ClearTextOnFocus = false
+tickBox.Text = "Tick Hz: " .. tostring(MoonDiety.State.TickSpeed)
+tickBox.Parent = panel
+
+local boxCorner = Instance.new("UICorner")
+boxCorner.CornerRadius = UDim.new(0, 6)
+boxCorner.Parent = tickBox
+
+tickBox.FocusLost:Connect(function()
+local raw = tickBox.Text:match("%d+%.?%d*")
+local num = tonumber(raw)
+if num and num > 0 and num < math.huge then
+MoonDiety.SetTickSpeed(num)
+else
+syncUiState()
+end
+end)
+
+makeButton("Cycle ESP Color", 166, Color3.fromRGB(92, 54, 156), function()
+local nextIndex = (MoonDiety.State.ColorIndex % #ESP_PALETTE) + 1
+MoonDiety.State.ColorIndex = nextIndex
+MoonDiety.SetEspColor(ESP_PALETTE[nextIndex])
+end)
+
+makeButton("Unload / Destroy", 206, Color3.fromRGB(150, 45, 55), function()
+MoonDiety.Destroy()
+end)
+
+MoonDiety.UiRefs.GodButton = godBtn
+MoonDiety.UiRefs.EspButton = espBtn
+MoonDiety.UiRefs.TickBox = tickBox
+syncUiState()
+end
+
+MoonDiety.SetGodMode(MoonDiety.State.GodMode)
+MoonDiety.SetTickSpeed(MoonDiety.State.TickSpeed)
+MoonDiety.ToggleEsp(MoonDiety.State.EspGlowEnabled)
+MoonDiety.MountExampleUI()
+
+return MoonDiety
